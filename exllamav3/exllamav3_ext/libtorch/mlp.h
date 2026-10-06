@@ -8,9 +8,18 @@ namespace py = pybind11;
 #include "linear.h"
 #include "../graph.cuh"
 
-// Rows the statics of the one-call decode paths are sized for, on every backend. Must match MAX_BSZN in
-// modules/mlp.py. Which batches take those paths is DECODE_MAX_BSZ (util/backend.py)
+// Rows the statics of the one-call MoE decode paths (BC_BlockSparseMLP) are sized for, on every backend. Must
+// match MAX_BSZN in modules/mlp.py. Which batches take the MoE paths is DECODE_MAX_BSZ (util/backend.py); the
+// dense BC_GatedMLP is sized by MLP_MAX_ROWS below and takes up to _bc_mlp_max_rows rows (modules/mlp.py)
 #define MAX_BSZN 32
+
+// Rows (bsz * q_len) the graphed dense BC_GatedMLP takes. modules/mlp.py sends it up to this many
+// rows on every backend, past DECODE_MAX_BSZ (8 on ROCm): a batched speculative verify is
+// bsz x (draft + 1) rows, e.g. 4 x 8. Must match MLP_MAX_ROWS in modules/mlp.py, which sizes the
+// static scratch. Same value as MAX_BSZN today, but separate: it bounds only this class's graphs and scratch
+#define MLP_MAX_ROWS 32
+// A fused MoE layer runs its shared experts through their BC_GatedMLP at up to MAX_BSZN rows
+static_assert(MLP_MAX_ROWS >= MAX_BSZN, "MLP_MAX_ROWS must cover MAX_BSZN");
 
 // Gate and up projections run as one fused MGEMM when the pointer tables are given, otherwise
 // as two separate GEMV/GEMM calls -- for num_tokens > 1 these go directly through exl3_gemm_gr
@@ -39,14 +48,14 @@ struct BC_GatedMLP
     std::shared_ptr<BC_LinearEXL3> down;
     float act_limit;
 
-    // graph_bszN[num_tokens - 1] covers num_tokens 1..MAX_BSZN (num_tokens==1 behaves exactly as
-    // the original dedicated bsz-1 path)
-    Graph graph_bszN[MAX_BSZN];
+    // graph_bszN[num_tokens - 1] covers num_tokens 1..MLP_MAX_ROWS (num_tokens==1 behaves exactly
+    // as the original dedicated bsz-1 path)
+    Graph graph_bszN[MLP_MAX_ROWS];
 
     // guh/gu hold TWO slots (gate, up) side by side; the fused mgemm kernel addresses slot j at
     // raw offset j*size_m*size_k from the base pointer, which only lines up with a slice of the
-    // (2, MAX_BSZN, width) static buffer when num_tokens == MAX_BSZN (slicing dim 1 leaves dim
-    // 0's stride at MAX_BSZN*width, not num_tokens*width, corrupting the slot-1 address for any
+    // (2, MLP_MAX_ROWS, width) static buffer when num_tokens == MLP_MAX_ROWS (slicing dim 1 leaves
+    // dim 0's stride at MLP_MAX_ROWS*width, not num_tokens*width, corrupting the slot-1 address for any
     // other num_tokens). Reshaping the static's leading 2*num_tokens*width elements instead gives
     // the exact (2, num_tokens, width) layout without a per-layer allocation (the statics are
     // shared by every layer on the device, these buffers are only live within one replay)
@@ -95,8 +104,11 @@ struct BC_GatedMLP
         act_limit           (_act_limit)
     {
         TORCH_CHECK(gu_ptrs_trellis.has_value() || (gate && up), "BC_GatedMLP: need fused mgemm tensors or gate/up handles");
-        TORCH_CHECK(guh.is_contiguous() && gu.is_contiguous() && guh.size(1) == MAX_BSZN && gu.size(1) == MAX_BSZN,
-                    "BC_GatedMLP: guh/gu must be contiguous (2, MAX_BSZN, width) statics");
+        TORCH_CHECK(guh.dim() == 3 && gu.dim() == 3 && guh.size(0) == 2 && gu.size(0) == 2 &&
+                    guh.size(1) >= MLP_MAX_ROWS && gu.size(1) >= MLP_MAX_ROWS &&
+                    a.size(1) >= MLP_MAX_ROWS && down_xh.size(1) >= MLP_MAX_ROWS &&
+                    guh.is_contiguous() && gu.is_contiguous(),
+                    "BC_GatedMLP: scratch must be contiguous (2, MLP_MAX_ROWS, width) / (1, MLP_MAX_ROWS, width)");
     }
 
     void run_bszN_gr

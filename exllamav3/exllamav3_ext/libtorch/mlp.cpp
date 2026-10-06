@@ -19,9 +19,9 @@ void BC_GatedMLP::run_bszN_gr
     Graph* graph
 )
 {
-    // guh/gu hold 2 slots (gate, up); slicing the static (2, MAX_BSZN, width) buffers along dim 1
-    // would leave dim 0's stride at MAX_BSZN*width instead of num_tokens*width, corrupting the
-    // fused mgemm kernel's raw j*size_m*size_k slot addressing for any num_tokens != MAX_BSZN --
+    // guh/gu hold 2 slots (gate, up); slicing the static (2, MLP_MAX_ROWS, width) buffers along dim 1
+    // would leave dim 0's stride at MLP_MAX_ROWS*width instead of num_tokens*width, corrupting the
+    // fused mgemm kernel's raw j*size_m*size_k slot addressing for any num_tokens != MLP_MAX_ROWS --
     // use exactly-shaped views instead (a/down_xh have no such issue: their slot dim is size 1,
     // so slicing the token dim -- the true leading dim there -- stays contiguous)
     at::Tensor guh_n     = slot_pair_view(guh, num_tokens);
@@ -91,7 +91,7 @@ void BC_GatedMLP::run_bszN
 )
 {
     int num_tokens = (int) x.numel() / (int) x.size(-1);
-    TORCH_CHECK(num_tokens >= 1 && num_tokens <= MAX_BSZN, "run_bszN: bsz out of supported range");
+    TORCH_CHECK(num_tokens >= 1 && num_tokens <= MLP_MAX_ROWS, "run_bszN: bsz out of supported range");
     int graphidx = num_tokens - 1;
 
     c10::cuda::CUDAGuard device_guard(x.device());
