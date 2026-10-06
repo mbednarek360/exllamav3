@@ -319,10 +319,12 @@ __device__ __forceinline__ void exl3_gemv_fused_epilogue_mr
 {
     if (lane < 16)
     {
+        // Predicated rather than an early break: the break form stops the full unroll at M = 32, which
+        // leaves acc dynamically indexed (in scratch)
         #pragma unroll
         for (int r = 0; r < M; ++r)
         {
-            if (r >= rows_valid) break;
+            if (r >= rows_valid) continue;
             const int64_t out_idx = row_off + (int64_t) r * ldc + tile_n * 16 + lane;
             if constexpr (c_fp32)
                 ((float*) Cb)[out_idx] = acc[r];
