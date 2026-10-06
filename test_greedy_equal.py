@@ -1,4 +1,4 @@
-"""GPU-owner-only: greedy DFlash2 output of one checkout, saved for an exact comparison against another.
+"""GPU test: greedy DFlash2 output of one checkout, saved for an exact comparison against another.
 
 Loads the target + DFlash2 draft like TabbyAPI (Q4 caches, max_history = draft tokens), runs each prompt
 greedily, and writes the generated token ids to --out. Run it once per checkout (PYTHONPATH selects the tree),
@@ -6,10 +6,10 @@ then --compare the two files: every prompt must match token for token. exllamav3
 PYTHONPATH entry (checked; this script's own directory is dropped from sys.path), and --compare requires
 both files to hold this script's full prompt set.
 
-  source env.sh; export EXL3_GDN_REPLAY=1
-  PYTHONPATH=$W/wt-dev   python $W/wt-batch/test_greedy_equal.py --out /tmp/greedy_dev.json
-  PYTHONPATH=$W/wt-batch python $W/wt-batch/test_greedy_equal.py --out /tmp/greedy_batch.json
-  python $W/wt-batch/test_greedy_equal.py --compare /tmp/greedy_dev.json /tmp/greedy_batch.json
+  source setup/env.sh (from the recipe); export EXL3_GDN_REPLAY=1
+  PYTHONPATH=/path/to/exllamav3-baseline python test_greedy_equal.py --out /tmp/greedy_baseline.json
+  PYTHONPATH=/path/to/exllamav3-rdna4    python test_greedy_equal.py --out /tmp/greedy_rdna4.json
+  python test_greedy_equal.py --compare /tmp/greedy_baseline.json /tmp/greedy_rdna4.json
 
 --bsz N runs the prompts as N concurrent jobs instead of one at a time. A batched verify is not expected to
 be bit-identical to bs1 (the split-decode attention splits differently at another batch size, so its combine
@@ -17,8 +17,8 @@ rounds differently), so compare a batched file against a bs1 file for the common
 """
 import argparse, json, os, sys, time
 
-# Python puts this script's directory (the wt-batch checkout) first on sys.path, ahead of PYTHONPATH, so
-# without this every run would import wt-batch whatever PYTHONPATH says. Drop that entry only: when
+# Python puts this script's directory (the checkout it ships in) first on sys.path, ahead of PYTHONPATH, so
+# without this every run would import that checkout whatever PYTHONPATH says. Drop that entry only: when
 # PYTHONPATH names this same checkout, its own (later) entry stays
 _HERE = os.path.dirname(os.path.abspath(__file__))
 if sys.path and os.path.abspath(sys.path[0] or os.curdir) == _HERE:
@@ -34,7 +34,7 @@ def check_import_tree(exllamav3):
     """Fail unless exllamav3 came from the first PYTHONPATH entry (the checkout under test)."""
     pp = [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p]
     if not pp:
-        sys.exit("FAIL: set PYTHONPATH to the checkout under test (e.g. $W/wt-dev or $W/wt-batch)")
+        sys.exit("FAIL: set PYTHONPATH to the checkout under test (e.g. /path/to/exllamav3-rdna4)")
     tree = os.path.realpath(pp[0])
     loaded = os.path.realpath(exllamav3.__file__)
     if not loaded.startswith(tree + os.sep):
@@ -110,7 +110,7 @@ def main():
 
     prompts = PROMPTS
     # The system prompt keeps every prompt above 32 tokens: a 9..32-token prefill now takes the WMMA GEMV
-    # (rdna4-dev: the cooperative GEMM), which rounds differently by design. Decode / verify at bs1 (8 rows) runs
+    # (before the batching series: the cooperative GEMM), which rounds differently by design. Decode / verify at bs1 (8 rows) runs
     # the same kernels in both trees, so with longer prompts the outputs must match exactly
     system = ("Think efficiently. Work through the problem once, carefully. If you notice yourself re-deriving "
               "the same result, second-guessing a conclusion you already checked, or cycling between options, "

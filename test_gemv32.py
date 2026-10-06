@@ -1,7 +1,8 @@
-"""GPU-owner-only test: gfx12 WMMA multi-row GEMV at rows 2..32 against reconstruct + hgemm.
+"""GPU test: gfx12 WMMA multi-row GEMV at rows 2..32 against reconstruct + hgemm.
 
-Loads the model and runs GPU kernels; do not run it in a code-only session. Run it with this checkout's
-extension on PYTHONPATH and env.sh sourced (the script forces EXL3_GEMV_WMMA / _U / _MAX_M per check).
+Loads the model and runs GPU kernels, so run it with nothing else on the GPU. Run it with this checkout's
+extension on PYTHONPATH and the runtime environment set (source setup/env.sh, from the recipe); the script forces
+EXL3_GEMV_WMMA / _U / _MAX_M per check.
 
 Checks, per projection (attention, GDN, MLP, lm_head; --draft adds the DFlash2 fc and an MLP):
   1. accuracy: rows 2..32 (or --rows), fp16 and fp32 output, U = 1/2/4, against reconstruct_hgemm; the
