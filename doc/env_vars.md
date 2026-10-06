@@ -304,13 +304,20 @@ forces shuffle extraction, `1` forces shared-memory staging. Testing only.
 
 ### `EXL3_GEMV_WMMA` (ROCm gfx1200 / gfx1201; default: `0`)
 
-Multi-row EXL3 GEMV (2-8 rows, e.g. a speculative verify) on the gfx12 WMMA units: each 16x16
-trellis tile is decoded once and one `v_wmma_f32_16x16x16_f16` takes all rows, instead of one
-fdot2 chain per row. Covers integer bitrates in the single-matrix GEMV and the unweighted
-single-token multi-matrix GEMV; everything else keeps the fdot2 kernels. Devices other than
+Multi-row EXL3 GEMV (2-16 rows, e.g. a speculative verify, or a batched one at bsz 2 x 8 rows) on
+the gfx12 WMMA units: each 16x16 trellis tile is decoded once and one `v_wmma_f32_16x16x16_f16`
+takes all rows, instead of one fdot2 chain per row. Covers integer bitrates in the single-matrix
+GEMV and the unweighted single-token multi-matrix GEMV; everything else keeps the fdot2 kernels
+(2-8 rows) or the cooperative GEMM (9 rows and up). Devices other than
 gfx1200 / gfx1201 (gfx11 included) also keep them whatever the setting: eligibility is checked per
 device at runtime. Results match the fdot2 path to fp32 rounding, not bit for bit. Read on every
 call, unlike most C++-side variables, so tests can toggle it.
+
+### `EXL3_GEMV_MAX_M` (ROCm; default: `16`)
+
+Largest row count the RDNA multi-row GEMV takes (clamped to 1-16). Rows 9 and up need
+`EXL3_GEMV_WMMA` on a gfx12 device and fall back to the cooperative GEMM otherwise. `8` restores
+the previous limit, `1` switches the multi-row path off. Read on every call.
 
 ### `EXL3_GEMV_WMMA_U` (default: `4`)
 
