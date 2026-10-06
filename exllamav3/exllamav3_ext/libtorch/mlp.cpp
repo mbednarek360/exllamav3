@@ -92,12 +92,18 @@ void BC_GatedMLP::run_bszN
 {
     int num_tokens = (int) x.numel() / (int) x.size(-1);
     TORCH_CHECK(num_tokens >= 1 && num_tokens <= MLP_MAX_ROWS, "run_bszN: bsz out of supported range");
+    TORCH_CHECK(x.scalar_type() == at::kHalf, "BC_GatedMLP::run_bszN: input must be fp16");
+    TORCH_CHECK(d.scalar_type() == at::kHalf || d.scalar_type() == at::kFloat,
+                "BC_GatedMLP::run_bszN: output must be fp16 or fp32");
+    TORCH_CHECK(d.numel() == (int64_t) num_tokens * down->svh.size(0) && d.is_contiguous(),
+                "BC_GatedMLP::run_bszN: output must be contiguous (num_tokens, out_features)");
     int graphidx = num_tokens - 1;
+    const int dtypeidx = d.scalar_type() == at::kFloat ? 1 : 0;
 
     c10::cuda::CUDAGuard device_guard(x.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
-    Graph& g = graph_bszN[graphidx];
+    Graph& g = graph_bszN[dtypeidx][graphidx];
 
     if (g.disabled || (!g.ready && !g.ready_to_record))
     {

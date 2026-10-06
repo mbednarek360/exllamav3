@@ -48,9 +48,12 @@ struct BC_GatedMLP
     std::shared_ptr<BC_LinearEXL3> down;
     float act_limit;
 
-    // graph_bszN[num_tokens - 1] covers num_tokens 1..MLP_MAX_ROWS (num_tokens==1 behaves exactly
-    // as the original dedicated bsz-1 path)
-    Graph graph_bszN[MLP_MAX_ROWS];
+    // graph_bszN[fp32 output][num_tokens - 1] covers num_tokens 1..MLP_MAX_ROWS (num_tokens==1 behaves
+    // exactly as the original dedicated bsz-1 path). The output dtype is part of the key: the down
+    // projection's epilogue (fp16 or fp32 stores) is baked into the captured kernel, and replaying a
+    // graph captured for the other dtype with only the output pointer patched would write the wrong
+    // element size into d
+    Graph graph_bszN[2][MLP_MAX_ROWS];
 
     // guh/gu hold TWO slots (gate, up) side by side; the fused mgemm kernel addresses slot j at
     // raw offset j*size_m*size_k from the base pointer, which only lines up with a slice of the
