@@ -2,7 +2,9 @@
 
 Loads the target + DFlash2 draft like TabbyAPI (Q4 caches, max_history = draft tokens), runs each prompt
 greedily, and writes the generated token ids to --out. Run it once per checkout (PYTHONPATH selects the tree),
-then --compare the two files: every prompt must match token for token.
+then --compare the two files: every prompt must match token for token. exllamav3 must import from the first
+PYTHONPATH entry (checked; this script's own directory is dropped from sys.path), and --compare requires
+both files to hold this script's full prompt set.
 
   source env.sh; export EXL3_GDN_REPLAY=1
   PYTHONPATH=$W/wt-dev   python $W/wt-batch/test_greedy_equal.py --out /tmp/greedy_dev.json
@@ -15,10 +17,47 @@ rounds differently), so compare a batched file against a bs1 file for the common
 """
 import argparse, json, os, sys, time
 
+# Python puts this script's directory (the wt-batch checkout) first on sys.path, ahead of PYTHONPATH, so
+# without this every run would import wt-batch whatever PYTHONPATH says. Drop that entry only: when
+# PYTHONPATH names this same checkout, its own (later) entry stays
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if sys.path and os.path.abspath(sys.path[0] or os.curdir) == _HERE:
+    sys.path.pop(0)
+
+PROMPTS = ["Write a Python LRU cache class with get/put and unit tests. Code only.",
+           "Write a Python function to parse ISO-8601 durations, with tests. Code only.",
+           "Write a Python trie with insert, search and prefix listing, with tests. Code only.",
+           "Write a Python token-bucket rate limiter class with tests. Code only."]
+
+
+def check_import_tree(exllamav3):
+    """Fail unless exllamav3 came from the first PYTHONPATH entry (the checkout under test)."""
+    pp = [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p]
+    if not pp:
+        sys.exit("FAIL: set PYTHONPATH to the checkout under test (e.g. $W/wt-dev or $W/wt-batch)")
+    tree = os.path.realpath(pp[0])
+    loaded = os.path.realpath(exllamav3.__file__)
+    if not loaded.startswith(tree + os.sep):
+        sys.exit(f"FAIL: exllamav3 imported from {loaded}, not from the PYTHONPATH checkout {tree}")
+    return tree
+
 
 def compare(a_path, b_path):
     a, b = json.load(open(a_path)), json.load(open(b_path))
     print(f"A: {a_path} ({a['meta']})\nB: {b_path} ({b['meta']})")
+    # Same prompt set on both sides, every prompt present, every output non-empty
+    n = len(PROMPTS)
+    problems = []
+    for tag, r in (("A", a), ("B", b)):
+        if r.get("prompts") != PROMPTS:
+            problems.append(f"{tag}: prompt set differs from this script's ({len(r.get('prompts') or [])} prompts)")
+        if len(r["ids"]) != n:
+            problems.append(f"{tag}: {len(r['ids'])} outputs, expected {n}")
+        if any(len(x) == 0 for x in r["ids"]):
+            problems.append(f"{tag}: empty output(s)")
+    if problems:
+        print("FAIL: " + "; ".join(problems))
+        return False
     ok = True
     for i, (x, y) in enumerate(zip(a["ids"], b["ids"])):
         n = next((k for k, (p, q) in enumerate(zip(x, y)) if p != q), min(len(x), len(y)))
@@ -49,6 +88,8 @@ def main():
     os.environ.setdefault("HIP_VISIBLE_DEVICES", "0")
     import torch
     import exllamav3
+    tree = check_import_tree(exllamav3)
+    print(f"exllamav3 from {os.path.dirname(exllamav3.__file__)} (PYTHONPATH checkout {tree})")
     from exllamav3 import Config, Model, Cache, Tokenizer, Generator, Job, ArgmaxSampler
     from exllamav3.cache import CacheLayer_quant
 
@@ -67,10 +108,7 @@ def main():
                     max_batch_size = max(args.bsz, 1), num_draft_tokens = args.draft_tokens,
                     recurrent_cache_size = 512 * 1024**2)
 
-    prompts = ["Write a Python LRU cache class with get/put and unit tests. Code only.",
-               "Write a Python function to parse ISO-8601 durations, with tests. Code only.",
-               "Write a Python trie with insert, search and prefix listing, with tests. Code only.",
-               "Write a Python token-bucket rate limiter class with tests. Code only."]
+    prompts = PROMPTS
     # The system prompt keeps every prompt above 32 tokens: a 9..32-token prefill now takes the WMMA GEMV
     # (rdna4-dev: the cooperative GEMM), which rounds differently by design. Decode / verify at bs1 (8 rows) runs
     # the same kernels in both trees, so with longer prompts the outputs must match exactly
@@ -106,7 +144,8 @@ def main():
     n = sum(len(v) for v in results.values())
     meta = (f"{os.path.dirname(exllamav3.__file__)}, bsz {args.bsz}, draft {args.draft_tokens}, "
             f"budget {os.environ.get('EXL3_DRAFT_ROW_BUDGET', 'unset')}, {n} tokens in {wall:.1f}s")
-    json.dump({"meta": meta, "ids": [results[i] for i in range(len(prompts))]}, open(args.out, "w"))
+    json.dump({"meta": meta, "prompts": prompts, "ids": [results[i] for i in range(len(prompts))]},
+              open(args.out, "w"))
     print(f"wrote {args.out}: {meta}")
     for i in range(len(prompts)):
         print(f"--- prompt {i}: {len(results[i])} tokens\n{tok.decode(torch.tensor(results[i]))[:300]}")

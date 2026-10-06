@@ -11,12 +11,19 @@ Checks, per projection (attention, GDN, MLP, lm_head; --draft adds the DFlash2 f
      how many other jobs share the verify)
   3. timing: WMMA vs the cooperative GEMM fallback (EXL3_GEMV_WMMA=0) at 8 / 16 / 24 / 32 rows
   4. multi-matrix GEMV (fused gate+up mgemm, the GatedMLP path) at rows 9..32 against reconstruct_hgemm
-  5. graphed BC GatedMLP at rows 1..32: graph replays (3rd call on) equal the eager first call bit for bit,
-     with fresh input/output tensors each call, and the output matches a reconstruct + hgemm MLP
+  5. graphed BC GatedMLP at rows 1..32: per row count 8 calls with distinct inputs (all kept alive), fp32 and
+     fp16 output interleaved (one graph per row count and output dtype); every call, eager, capture and
+     replay, matches the module's eager path on its own input, and the first matches reconstruct + hgemm
 """
 import argparse
 import os
+import sys
 from pathlib import Path
+
+# Python puts this script's directory first on sys.path, ahead of PYTHONPATH; drop it so the checkout
+# under test is the one PYTHONPATH names (checked in main)
+if sys.path and os.path.abspath(sys.path[0] or os.curdir) == os.path.dirname(os.path.abspath(__file__)):
+    sys.path.pop(0)
 
 os.environ.setdefault("HIP_VISIBLE_DEVICES", "0")
 os.environ["EXL3_GEMV_MAX_M"] = "32"
@@ -151,33 +158,63 @@ def check_mgemm(model, rows_list, args):
         print(f"  rows {rows}: gate {eg:.3g} up {eu:.3g}", flush = True)
 
 
+def mlp_eager(mlp, x, out_dtype):
+    """The module's own eager path (BC graph detached): the same projection kernels, launched one by one
+    through Python, so a graph replay must reproduce it"""
+    bc = mlp.bc
+    mlp.bc = None
+    try:
+        return mlp.forward(x, {}, out_dtype = out_dtype)
+    finally:
+        mlp.bc = bc
+
+
 def check_bc_mlp(model, args):
     mlps = [m for m in walk(model) if type(m).__name__ == "GatedMLP" and m.bc is not None]
     assert mlps, "no GatedMLP with a BC graph"
     mlp = mlps[0]
     limit = getattr(mlp_mod, "_bc_mlp_max_rows", mlp_mod.MAX_BSZN)
-    print(f"\n5. graphed BC GatedMLP ({mlp.key}), Python row limit {limit}")
+    print(f"\n5. graphed BC GatedMLP ({mlp.key}), Python row limit {limit}, module out_dtype {mlp.out_dtype}")
     assert limit >= 32, "this checkout's GatedMLP BC limit is below 32 rows (EXL3_BC_MLP_MAX_ROWS set?)"
     set_wmma(True, 4)
     dev = mlp.device
     g, u, d = mlp.gates[0].inner, mlp.ups[0].inner, mlp.downs[0].inner
+    # Per row count: 8 calls alternating fp32 / fp16 output, so each output dtype goes eager, capture,
+    # replay, replay, interleaved with the other dtype's graph (a graph keyed by row count alone would
+    # replay the other dtype's epilogue into this output). Every call gets its own random input, kept
+    # alive, and its own output; all are checked after the last call, each against the eager path on its
+    # own input. A replay reading a stale input pointer, or writing a stale / wrongly sized output,
+    # lands on another call's data and misses by O(1)
+    dtypes = (torch.float, torch.half)
     for rows in list(range(1, 33)):
-        x0 = torch.randn(1, rows, mlp.hidden_size, dtype = torch.half, device = dev)
-        outs = []
-        for call in range(5):
-            x = x0.clone()   # fresh pointers every call: the graph has to patch input and output
-            outs.append(mlp.forward(x, {}).float().clone())
-        for call in range(1, 5):
-            assert torch.equal(outs[call], outs[0]), f"rows {rows}: call {call} (graph) != eager first call"
-        # reference: reconstruct + hgemm with the module's activation
+        xs, outs = [], []
+        for call in range(8):
+            dt = dtypes[call % 2]
+            x = torch.randn(1, rows, mlp.hidden_size, dtype = torch.half, device = dev)
+            y = mlp.forward(x, {}, out_dtype = dt)
+            assert y.dtype == dt, (rows, call, y.dtype, dt)
+            xs.append(x)
+            outs.append(y)
+        exact = 0
+        worst = 0.0
+        for call, (x, y) in enumerate(zip(xs, outs)):
+            ref = mlp_eager(mlp, x, dtypes[call % 2])
+            err = rel_err(y.float(), ref.float())
+            worst = max(worst, err)
+            exact += int(torch.equal(y, ref))
+            assert err <= args.replay_relative_error, \
+                f"rows {rows} call {call} ({dtypes[call % 2]}): BC output vs eager on its own input {err:.3g}"
+        # Absolute accuracy of the first call: reconstruct + hgemm with the module's activation
+        x0 = xs[0]
         gg = g.reconstruct_hgemm(x0, torch.half).float()
         uu = u.reconstruct_hgemm(x0, torch.half).float()
         a = (torch.nn.functional.silu(gg) * uu).half()
-        ref = d.reconstruct_hgemm(a, torch.float).float()
-        err = rel_err(outs[0], ref)
-        assert err <= args.mlp_relative_error, (rows, err)
+        ref0 = d.reconstruct_hgemm(a, torch.float).float()
+        err0 = rel_err(outs[0].float(), ref0)
+        assert err0 <= args.mlp_relative_error, (rows, err0)
         if rows in (1, 8, 9, 16, 17, 32) or args.verbose:
-            print(f"  rows {rows}: graph replays identical, rel_err vs reconstruct {err:.3g}", flush = True)
+            print(f"  rows {rows}: 8 calls fp32/fp16 interleaved, max rel_err vs eager {worst:.3g} "
+                  f"({exact}/8 bit-identical), rel_err vs reconstruct {err0:.3g}", flush = True)
 
 
 @torch.inference_mode()
@@ -191,8 +228,16 @@ def main():
     parser.add_argument("--relative-error", type = float, default = 0.005,
                         help = "max abs error / max reference magnitude")
     parser.add_argument("--mlp-relative-error", type = float, default = 0.02)
+    parser.add_argument("--replay-relative-error", type = float, default = 1e-3,
+                        help = "BC GatedMLP output vs the module's eager path on the same input")
     parser.add_argument("--verbose", action = "store_true")
     args = parser.parse_args()
+    import exllamav3
+    pp = [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p]
+    loaded = os.path.realpath(exllamav3.__file__)
+    assert pp and loaded.startswith(os.path.realpath(pp[0]) + os.sep), \
+        f"exllamav3 imported from {loaded}, not from the first PYTHONPATH entry {pp[:1]}"
+    print(f"exllamav3 from {os.path.dirname(loaded)}")
     torch.manual_seed(0)
 
     model = Model.from_config(Config.from_directory(args.model))
