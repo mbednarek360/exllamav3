@@ -31,6 +31,35 @@ _raw = os.environ.get("EXL3_BC_MLP_MAX_ROWS", "").strip()
 _bc_mlp_max_rows = max(1, min(int(_raw), MLP_MAX_ROWS)) if _raw else MLP_MAX_ROWS
 del _raw
 
+# Forward controls that Linear.forward / LinearEXL3.forward act on per projection (H capture, output
+# sensitivity capture, projection overrides, forced reconstruction); the fused paths (BC graphs, fused
+# gate+up mgemm) call the kernels directly and would silently skip them
+_PER_PROJECTION_PARAMS = ("capture", "capture_sens", "quant_preserve", "ovr", "reconstruct")
+
+
+def _plain_linear(linear, trim_ok: bool = False) -> bool:
+    """True when Linear.forward adds nothing around the quantized matmul: no LoRA adapter, no
+    output scales or softcap, and (unless the fused path does its own exact-width copy, trim_ok) no
+    padded-output trim. LoRA can be attached after load, so this is checked per forward."""
+    return (
+        not linear.lora_a_tensors and
+        linear.pre_scale == 1.0 and linear.post_scale == 1.0 and linear.softcap == 0.0 and
+        (trim_ok or not (linear.trim_padded_out and linear.out_features != linear.out_features_unpadded))
+    )
+
+
+def _fusable(params: dict, linears, trim_ok: bool = False) -> bool:
+    """May the projections run through a fused path (BC graph or fused gate+up mgemm)? Runs on every
+    MLP forward, so plain loops rather than any()/all() over generators"""
+    if params:
+        for k in _PER_PROJECTION_PARAMS:
+            if k in params:
+                return False
+    for l in linears:
+        if not _plain_linear(l, trim_ok):
+            return False
+    return True
+
 
 def gated_act_slopes(activation_fn: str, g: torch.Tensor, u: torch.Tensor, act_limit: float, act_limit2: float = 0.0):
     """
@@ -420,9 +449,12 @@ class MLP(Module):
         # Fused C++ path for single-token decode, replayed through an internal CUDA graph from
         # the third invocation on
         bsz, q_len, _ = x.shape
+        # The single captured graph bakes in the output dtype, so only the module's own dtype takes it
         if (
             self.bc is not None and bsz == 1 and q_len == 1 and
-            x.dtype == torch.float16 and x.is_contiguous()
+            x.dtype == torch.float16 and x.is_contiguous() and
+            (out_dtype is None or out_dtype == self.out_dtype) and
+            _fusable(params, (self.ups[0], self.downs[0]), trim_ok = True)   # BC_MLP stages padded dims itself
         ):
             d = torch.empty((bsz, q_len, self.out_size), dtype = out_dtype or self.out_dtype, device = x.device)
             self.bc.run_bsz1(x, d)
@@ -871,6 +903,12 @@ class GatedMLP(Module):
         self.load_local(self.device, 0)
 
 
+    def is_fusable(self, params: dict) -> bool:
+        """May every slice run through a fused path (see _fusable)? For callers that embed this
+        module's BC graph, e.g. BlockSparseMLP's fused shared experts"""
+        return all(_fusable(params, (self.gates[s], self.ups[s], self.downs[s])) for s in range(self.num_slices))
+
+
     @override
     def forward(
         self,
@@ -891,16 +929,23 @@ class GatedMLP(Module):
 
             for s in r:
 
+                # LoRA, per-projection forward controls and output post-processing need each
+                # projection's own Linear.forward: neither fused path (BC graph, fused gate+up
+                # mgemm) runs them, so such forwards take the unfused path below
+                fusable = _fusable(params, (self.gates[s], self.ups[s], self.downs[s]))
+
                 # run_bszN writes fp16 or fp32 only; other output dtypes run eagerly and cast in to2()
                 if (
-                    self.bc is not None and bsz * q_len <= _bc_mlp_max_rows and
+                    self.bc is not None and fusable and bsz * q_len <= _bc_mlp_max_rows and
+                    x.dtype == torch.float16 and x.is_contiguous() and
+                    self.downs[s].out_features == dim and
                     (out_dtype or self.out_dtype or x.dtype) in (torch.half, torch.float)
                 ):
                     d = torch.empty_like(x, dtype = out_dtype or self.out_dtype)
                     xv = x.view(1, bsz * q_len, dim)     # local view: x itself feeds every slice
                     self.bc.run_bszN(xv, d.view(xv.shape))
 
-                elif self.multi_gu[s] is None or bsz * q_len > 32:
+                elif self.multi_gu[s] is None or bsz * q_len > 32 or not fusable:
                     g = self.gates[s].forward(x, params)
                     u = self.ups[s].forward(x, params)
                     if "capture_sens" in params:
