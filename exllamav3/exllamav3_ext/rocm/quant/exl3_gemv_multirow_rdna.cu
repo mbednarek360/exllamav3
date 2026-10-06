@@ -1,5 +1,5 @@
 // =============================================================================
-// Multi-row GEMV for RDNA, fdot2 m = 2..8, gfx12 WMMA m = 2..16
+// Multi-row GEMV for RDNA, fdot2 m = 2..8, gfx12 WMMA m = 2..32
 // =============================================================================
 //
 // The GEMV fast paths take m == 1 only; at m = 2..8 -- speculative-decoding
@@ -35,7 +35,8 @@
 // helpers are shared), gated on a runtime LDS budget; not done here.
 //
 // Routing: exl3_gemm_gr and exl3_mgemm_gr call the two try_launch entry
-// points for 2 <= m <= EXL3_GEMV_MAX_M (default 16; 1 switches the path off)
+// points for 2 <= m <= EXL3_GEMV_MAX_M (default 32; 1 switches the path off;
+// m > 8 only on the gfx12 WMMA kernel)
 // before the cooperative kernels, in and out of graph capture. The
 // multi-matrix form declines sliced mode.
 //
@@ -71,9 +72,9 @@
 int exl3_gemv_max_m()
 {
     const char* env = std::getenv("EXL3_GEMV_MAX_M");
-    if (!env) return 16;
+    if (!env) return 32;
     int v = atoi(env);
-    return v < 1 ? 1 : (v > 16 ? 16 : v);
+    return v < 1 ? 1 : (v > 32 ? 32 : v);
 }
 
 // m == 1 goes through this structure too, with a row tile of 1 -- rows read
@@ -608,7 +609,7 @@ void exl3_gemv_mr_dot_single
 }
 
 // =============================================================================
-// Kernel 2w: the m <= 16 GEMV on gfx12 WMMA (EXL3_GEMV_WMMA=1)
+// Kernel 2w: the m <= 32 GEMV on gfx12 WMMA (EXL3_GEMV_WMMA=1)
 // =============================================================================
 // The fdot2 cores above spend one dot2 per row per weight pair, so an 8-row call
 // (a DFlash2 verify) costs ~1.4-1.9x a 1-row call although it reads the same
@@ -629,15 +630,32 @@ void exl3_gemv_mr_dot_single
 // lanes 0-15 before the row-wise fused epilogue. The <=8 specialization
 // retains the original scratch size and accumulator count.
 //
+// M = 32 (a batched verify at bsz 4 x 8 rows) runs two 16-row M tiles: each
+// decoded B tile is read from LDS once and feeds two WMMAs, one per tile of A
+// (rows 0-15, rows 16-31), so the trellis is still decoded once per tile. Each
+// output element's K order (warp chunk, U batch, WMMA) is the same for every
+// M, so a row's result does not depend on the row tile it ran in. The
+// cross-wave reduction scratch (WARPS x 32 x 16 floats) reuses the B staging
+// slots after a block barrier; stacked, the two would fill the 64 KB
+// workgroup limit at 16 waves.
+//
 // fp32 accumulation inside the WMMA differs in order from the fdot2 chain, so
 // results match the m == 1 path to rounding, not bit for bit.
 
 typedef _Float16 exl3_h8 __attribute__((ext_vector_type(8)));
 typedef float exl3_f8 __attribute__((ext_vector_type(8)));
 
+static inline int exl3_gemv_wmma_m(int rows)
+{
+    return rows <= 8 ? 8 : (rows <= 16 ? 16 : 32);
+}
+
 static inline size_t exl3_gemv_wmma_smem_bytes(int warps, int u, int rows)
 {
-    return (size_t) warps * u * 256 * sizeof(half) + (size_t) warps * (rows <= 8 ? 8 : 16) * 16 * sizeof(float);
+    const int M = exl3_gemv_wmma_m(rows);
+    const size_t sb = (size_t) warps * u * 256 * sizeof(half);
+    const size_t red = (size_t) warps * M * 16 * sizeof(float);
+    return M == 32 ? (sb > red ? sb : red) : sb + red;   // M == 32 aliases the two (see the body)
 }
 
 // One k-tile's B round trip through this wave's LDS slot and its WMMA (see the layout note above)
@@ -666,6 +684,42 @@ __device__ __forceinline__ void exl3_gemv_wmma_tile
     c = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a.v, b.v, c);
 }
 
+// exl3_gemv_wmma_tile with two 16-row M tiles of A (rows 0-15 into c0, rows 16-31 into c1) on one B tile
+__device__ __forceinline__ void exl3_gemv_wmma_tile2
+(
+    half* sb, FragB f0, FragB f1, const half* a_ptr0, const half* a_ptr1, bool row_ok0, bool row_ok1,
+    int lane, int b_off, exl3_f8& c0, exl3_f8& c1
+)
+{
+    union { uint4 u; half2 h2[4]; } w;
+    w.h2[0] = f0[0]; w.h2[1] = f0[1]; w.h2[2] = f1[0]; w.h2[3] = f1[1];
+    *((uint4*) (sb + lane * 8)) = w.u;
+
+    union AV { uint2 u[2]; exl3_h8 v; };
+    AV a0 = {}, a1 = {};
+    if (row_ok0)
+    {
+        const uint2 lo = *((const uint2*) a_ptr0);
+        const uint2 hi = *((const uint2*) (a_ptr0 + 8));
+        a0.u[0] = make_uint2(lo.x, hi.x);
+        a0.u[1] = make_uint2(lo.y, hi.y);
+    }
+    if (row_ok1)
+    {
+        const uint2 lo = *((const uint2*) a_ptr1);
+        const uint2 hi = *((const uint2*) (a_ptr1 + 8));
+        a1.u[0] = make_uint2(lo.x, hi.x);
+        a1.u[1] = make_uint2(lo.y, hi.y);
+    }
+
+    __syncwarp();
+    union { uint2 u[2]; exl3_h8 v; } b;
+    b.u[0] = *((const uint2*) (sb + b_off));
+    b.u[1] = *((const uint2*) (sb + b_off + 8));
+    c0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0.v, b.v, c0);
+    c1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1.v, b.v, c1);
+}
+
 template <int bits, bool c_fp32, int cb, int WARPS_PER_BLOCK, int U, int M>
 __device__ __forceinline__ void exl3_gemv_wmma_body
 (
@@ -683,12 +737,16 @@ __device__ __forceinline__ void exl3_gemv_wmma_body
 )
 {
 #if defined(__gfx1200__) || defined(__gfx1201__)
+    static_assert(M == 8 || M == 16 || M == 32, "WMMA GEMV row tile");
+    constexpr int MT = M == 32 ? 2 : 1;   // 16-row WMMA M tiles
     const int warp_id = threadIdx.x / 32;
     const int lane = threadIdx.x % 32;
 
     extern __shared__ char shared_mem[];
     half* sb = ((half*) shared_mem) + warp_id * U * 256;
-    float* sh_red = (float*) (shared_mem + WARPS_PER_BLOCK * U * 256 * sizeof(half));
+    // M == 32: the reduction scratch overlays the B slots, written only after a block barrier
+    float* sh_red = M == 32 ? (float*) shared_mem
+                            : (float*) (shared_mem + WARPS_PER_BLOCK * U * 256 * sizeof(half));
 
     constexpr int tile_elements = Exl3Width<bits>::tile_u16;
 
@@ -699,13 +757,22 @@ __device__ __forceinline__ void exl3_gemv_wmma_body
 
     const int h = lane >> 4;
     const int r = lane & 15;
-    const bool row_ok = r < size_m;
-    const half* a_row = A + (int64_t) (row_ok ? r : 0) * size_k + 4 * h;
+    // Lane row per M tile: 16 mt + r
+    bool row_ok[MT];
+    const half* a_row[MT];
+    uint32_t a_off[MT];
     // A for the unrolled loop: wave-uniform base + constant 32-bit lane offset (global_load saddr form). Rows
     // past size_m read row 0: they only land in output rows the epilogue never stores, so no branch is needed.
     typedef __attribute__((address_space(1))) const uint2 exl3_g_u2;
     exl3_g_char* a_g = (exl3_g_char*) (const char*) exl3_uni_ptr(A);
-    uint32_t a_off = (uint32_t) (((row_ok ? r : 0) * size_k + 4 * h) * sizeof(half));
+    #pragma unroll
+    for (int mt = 0; mt < MT; ++mt)
+    {
+        const int row = 16 * mt + r;
+        row_ok[mt] = row < size_m;
+        a_row[mt] = A + (int64_t) (row_ok[mt] ? row : 0) * size_k + 4 * h;
+        a_off[mt] = (uint32_t) (((row_ok[mt] ? row : 0) * size_k + 4 * h) * sizeof(half));
+    }
     const int b_off = 32 * (r & 7) + 4 * (r >> 3) + 16 * h;   // r doubles as the column for B
 
     // Trellis through the RDNA tiles core's decoder (exl3_gemv_tiles_rdna.cuh): per-lane raw-word plan computed
@@ -723,9 +790,11 @@ __device__ __forceinline__ void exl3_gemv_wmma_body
 
     // One accumulator per unrolled tile so the U WMMAs of a batch do not wait on each other; the A loads and
     // trellis loads of the batch are all issued before the first decode
-    exl3_f8 cu[U];
+    exl3_f8 cu[MT][U];
     #pragma unroll
-    for (int u = 0; u < U; ++u) cu[u] = exl3_f8{};
+    for (int mt = 0; mt < MT; ++mt)
+        #pragma unroll
+        for (int u = 0; u < U; ++u) cu[mt][u] = exl3_f8{};
     int kt = exl3_uni(kb0);
     const int kend = exl3_uni(kb1);
     for (; kt + U <= kend; kt += U)
@@ -739,16 +808,20 @@ __device__ __forceinline__ void exl3_gemv_wmma_body
             for (int i = 0; i < R; ++i)
                 raw[u][i] = exl3_ld_g(b_c + (size_t) u * b_stride, off[i]);
         union AV { uint2 u2[2]; exl3_h8 v; };
-        AV av[U];
-        exl3_opaque(a_off);
+        AV av[MT][U];
         #pragma unroll
-        for (int u = 0; u < U; ++u)
+        for (int mt = 0; mt < MT; ++mt)
         {
-            exl3_g_char* ap = a_g + (size_t) (kt + u) * 32;
-            const uint2 lo = *(exl3_g_u2*) (ap + a_off);          // k = 4h + 0..3
-            const uint2 hi = *(exl3_g_u2*) (ap + a_off + 16);     // k = 4h + 8..11
-            av[u].u2[0] = make_uint2(lo.x, hi.x);                 // -> k = 4h + {0,1,8,9,2,3,10,11}
-            av[u].u2[1] = make_uint2(lo.y, hi.y);
+            exl3_opaque(a_off[mt]);
+            #pragma unroll
+            for (int u = 0; u < U; ++u)
+            {
+                exl3_g_char* ap = a_g + (size_t) (kt + u) * 32;
+                const uint2 lo = *(exl3_g_u2*) (ap + a_off[mt]);          // k = 4h + 0..3
+                const uint2 hi = *(exl3_g_u2*) (ap + a_off[mt] + 16);     // k = 4h + 8..11
+                av[mt][u].u2[0] = make_uint2(lo.x, hi.x);                 // -> k = 4h + {0,1,8,9,2,3,10,11}
+                av[mt][u].u2[1] = make_uint2(lo.y, hi.y);
+            }
         }
         #pragma unroll
         for (int u = 0; u < U; ++u)
@@ -766,7 +839,9 @@ __device__ __forceinline__ void exl3_gemv_wmma_body
             union { uint2 u2[2]; exl3_h8 v; } b;
             b.u2[0] = *((const uint2*) (sb + u * 256 + b_off));
             b.u2[1] = *((const uint2*) (sb + u * 256 + b_off + 8));
-            cu[u] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av[u].v, b.v, cu[u]);
+            #pragma unroll
+            for (int mt = 0; mt < MT; ++mt)
+                cu[mt][u] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av[mt][u].v, b.v, cu[mt][u]);
         }
         __syncwarp();
         b_c += (size_t) U * b_stride;
@@ -778,19 +853,32 @@ __device__ __forceinline__ void exl3_gemv_wmma_body
         for (int i = 0; i < R; ++i) raw[i] = exl3_ld_g(b_c, off[i]);
         FragB f0, f1;
         exl3_dq_tile_decode<bits, cb>(raw, lp, f0, f1);
-        exl3_gemv_wmma_tile(sb, f0, f1, a_row + kt * 16, row_ok, lane, b_off, cu[0]);
+        if constexpr (MT == 1)
+            exl3_gemv_wmma_tile(sb, f0, f1, a_row[0] + kt * 16, row_ok[0], lane, b_off, cu[0][0]);
+        else
+            exl3_gemv_wmma_tile2(sb, f0, f1, a_row[0] + kt * 16, a_row[1] + kt * 16, row_ok[0], row_ok[1],
+                                 lane, b_off, cu[0][0], cu[1][0]);
         __syncwarp();
         b_c += b_stride;
     }
-    exl3_f8 c = cu[0];
+    exl3_f8 c[MT];
     #pragma unroll
-    for (int u = 1; u < U; ++u) c += cu[u];
+    for (int mt = 0; mt < MT; ++mt)
+    {
+        c[mt] = cu[mt][0];
+        #pragma unroll
+        for (int u = 1; u < U; ++u) c[mt] += cu[mt][u];
+    }
 
-    if (M == 16 || lane < 16)
+    // Lane (r, h) of M tile mt holds rows 16 mt + 8 h + i of column r; at M == 8 only h == 0 is real
+    if constexpr (M == 32) __syncthreads();   // every wave is done with its B slot before sh_red overlays it
+    if (M > 8 || lane < 16)
     {
         #pragma unroll
-        for (int i = 0; i < 8; ++i)
-            sh_red[(warp_id * M + 8 * (lane >> 4) + i) * 16 + (lane & 15)] = c[i];
+        for (int mt = 0; mt < MT; ++mt)
+            #pragma unroll
+            for (int i = 0; i < 8; ++i)
+                sh_red[(warp_id * M + 16 * mt + 8 * h + i) * 16 + r] = c[mt][i];
     }
     __syncthreads();
     if (warp_id != 0) return;
@@ -1054,7 +1142,8 @@ static inline int exl3_gemv_mr_warps(int size_k, int n_tiles, int bszm)
     else hipLaunchKernelGGL((kernel<bits_val, false, codebook, warps_val, u_val, m_val>), grid, block, smem, stream, __VA_ARGS__);
 #define LAUNCH_WMMA_U(kernel, bits_val, codebook, warps_val, u_val, ...) \
     if (size_m <= 8) { LAUNCH_WMMA_M(kernel, bits_val, codebook, warps_val, u_val, 8, __VA_ARGS__) } \
-    else { LAUNCH_WMMA_M(kernel, bits_val, codebook, warps_val, u_val, 16, __VA_ARGS__) }
+    else if (size_m <= 16) { LAUNCH_WMMA_M(kernel, bits_val, codebook, warps_val, u_val, 16, __VA_ARGS__) } \
+    else { LAUNCH_WMMA_M(kernel, bits_val, codebook, warps_val, u_val, 32, __VA_ARGS__) }
 #define LAUNCH_WMMA_W(kernel, bits_val, codebook, warps_val, ...) \
     switch (u) { \
         case 1: LAUNCH_WMMA_U(kernel, bits_val, codebook, warps_val, 1, __VA_ARGS__) break; \

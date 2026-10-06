@@ -200,7 +200,7 @@ int exl3_gemm_gr
     }
 
 #if defined(USE_ROCM)
-    // RDNA: m = 1..8 take fdot2, gfx12 WMMA can take m = 2..16 (rocm/quant/exl3_gemv_multirow_rdna.cu), in and out of graph
+    // RDNA: m = 1..8 take fdot2, gfx12 WMMA can take m = 2..32 (rocm/quant/exl3_gemv_multirow_rdna.cu), in and out of graph
     // capture, ahead of every other path. Half-integer rates go as the pseudo width EXL3_HALF_BITS(K)
     if (force_shape_idx <= 0 && force_num_sms <= 0 && size_m >= 1 && size_m <= exl3_gemv_max_m()
         && (!half_k || exl3_rocm_half_gemv_enabled()))
@@ -699,7 +699,7 @@ int exl3_mgemm_gr
 
 #if defined(USE_ROCM)
     // RDNA: the plain-launch multi-matrix GEMVs (rocm/quant/exl3_mgemv_rdna.cu, exl3_gemv_multirow_rdna.cu)
-    // take m = 1..8 (gfx12 WMMA up to 16) ahead of the cooperative kernel. Sliced mode is per-source strided, which they do not
+    // take m = 1..8 (gfx12 WMMA up to 32) ahead of the cooperative kernel. Sliced mode is per-source strided, which they do not
     // handle, so it stays on the cooperative kernel
     if (size_m >= 1 && size_m <= exl3_gemv_max_m() && force_shape_idx <= 0 && force_num_sms <= 0 && !had_src_list
         && (!half_k || exl3_rocm_half_gemv_enabled()))
