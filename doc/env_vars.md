@@ -55,7 +55,8 @@ swallowed. Set to `0` to disable the path entirely.
 Split-decode attention, graph-captured and eager: a program takes up to 32 of a kv head's
 (query position, GQA head) rows (`decode_row_layout`), so a verify step with more rows than that
 (q_len 8 with a group of 6 is 48) still reads and dequantizes each K/V tile in two programs. `1`
-raises the cap to 128 rows, one program per kv head for every q_len the kernel takes, and, unless
+raises the cap to 128 rows: one program per kv head while q_len x group <= 128 (every q_len up to
+16 for a group of 6 or 8; larger groups still split), and, unless
 `EXL3_DEC_SPLIT_MULT` is set, aims for 8 (single-token) or 4 (multi-token) programs per CU
 instead of 2. Tuned on gfx1201.
 

@@ -6,7 +6,7 @@ then --compare the two files: every prompt must match token for token. exllamav3
 PYTHONPATH entry (checked; this script's own directory is dropped from sys.path), and --compare requires
 both files to hold this script's full prompt set.
 
-  source setup/env.sh (from the recipe); export EXL3_GDN_REPLAY=1
+  source setup/env.sh (from the recipe)
   PYTHONPATH=/path/to/exllamav3-baseline python test_greedy_equal.py --out /tmp/greedy_baseline.json
   PYTHONPATH=/path/to/exllamav3-rdna4    python test_greedy_equal.py --out /tmp/greedy_rdna4.json
   python test_greedy_equal.py --compare /tmp/greedy_baseline.json /tmp/greedy_rdna4.json
@@ -110,8 +110,9 @@ def main():
 
     prompts = PROMPTS
     # The system prompt keeps every prompt above 32 tokens: a 9..32-token prefill now takes the WMMA GEMV
-    # (before the batching series: the cooperative GEMM), which rounds differently by design. Decode / verify at bs1 (8 rows) runs
-    # the same kernels in both trees, so with longer prompts the outputs must match exactly
+    # (before the batching series: the cooperative GEMM), which rounds differently by design. Between two trees
+    # whose decode / verify at bs1 (8 rows) runs the same kernels, the outputs must then match exactly. Across
+    # kernel changes (e.g. the dense-row split-decode attention), expect divergences at near-ties only
     system = ("Think efficiently. Work through the problem once, carefully. If you notice yourself re-deriving "
               "the same result, second-guessing a conclusion you already checked, or cycling between options, "
               "stop and commit to the best-supported answer. A confident best answer beats an unfinished analysis.")
@@ -143,7 +144,8 @@ def main():
     wall = time.time() - t0
     n = sum(len(v) for v in results.values())
     meta = (f"{os.path.dirname(exllamav3.__file__)}, bsz {args.bsz}, draft {args.draft_tokens}, "
-            f"budget {os.environ.get('EXL3_DRAFT_ROW_BUDGET', 'unset')}, {n} tokens in {wall:.1f}s")
+            + ", ".join(f"{k} {os.environ.get(k, 'unset')}" for k in ("EXL3_GEMV_WMMA", "EXL3_DEC_GROUP", "EXL3_DEC_Q4W", "EXL3_GRAPHS"))
+            + f", {n} tokens in {wall:.1f}s")
     json.dump({"meta": meta, "prompts": prompts, "ids": [results[i] for i in range(len(prompts))]},
               open(args.out, "w"))
     print(f"wrote {args.out}: {meta}")

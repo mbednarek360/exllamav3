@@ -23,7 +23,8 @@ def make_caches(n_kv, head_dim, bits, num_pages, page_size, device):
 
 
 @pytest.mark.nogpu
-def test_row_layout_shapes():
+def test_row_layout_shapes(monkeypatch):
+    monkeypatch.delenv("EXL3_DEC_GROUP", raising = False)
     # 5-token verify over a 6-head group: one 32-row program
     assert decode_row_layout(5, 6, 128) == (32, 1)
     assert decode_row_layout(5, 6, 256) == (32, 1)
@@ -31,6 +32,18 @@ def test_row_layout_shapes():
     assert decode_row_layout(1, 16, 128) == (16, 1)
     assert decode_row_layout(8, 8, 128) == (32, 2)
     assert decode_row_layout(1, 1, 256) == (16, 1)
+
+
+@pytest.mark.nogpu
+def test_row_layout_shapes_group_override(monkeypatch):
+    # EXL3_DEC_GROUP=1: rows capped at 128 instead of 32, so a kv head's rows share one program while they fit
+    monkeypatch.setenv("EXL3_DEC_GROUP", "1")
+    assert decode_row_layout(8, 8, 128) == (64, 1)
+    assert decode_row_layout(8, 6, 256) == (64, 1)
+    assert decode_row_layout(16, 6, 256) == (128, 1)
+    assert decode_row_layout(1, 6, 256) == (16, 1)
+    assert decode_row_layout(16, 16, 128) == (128, 2)
+    assert decode_row_layout(16, 32, 128) == (128, 4)
 
 
 @pytest.mark.parametrize("head_dim", [128, 256])

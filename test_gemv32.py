@@ -175,7 +175,10 @@ def check_bc_mlp(model, args):
     assert mlps, "no GatedMLP with a BC graph"
     mlp = mlps[0]
     limit = getattr(mlp_mod, "_bc_mlp_max_rows", mlp_mod.MAX_BSZN)
-    print(f"\n5. graphed BC GatedMLP ({mlp.key}), Python row limit {limit}, module out_dtype {mlp.out_dtype}")
+    graphs = os.environ.get("EXL3_GRAPHS", "unset")
+    print(f"\n5. graphed BC GatedMLP ({mlp.key}), Python row limit {limit}, module out_dtype {mlp.out_dtype}, "
+          f"EXL3_GRAPHS {graphs}" + ("" if graphs == "1" else " (ROCm default off: no capture / replay, this checks the "
+                                     "direct C++ path; run again with EXL3_GRAPHS=1 for replay)"))
     assert limit >= 32, "this checkout's GatedMLP BC limit is below 32 rows (EXL3_BC_MLP_MAX_ROWS set?)"
     set_wmma(True, 4)
     dev = mlp.device
