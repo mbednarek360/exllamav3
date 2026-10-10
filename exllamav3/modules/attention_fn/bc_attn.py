@@ -371,7 +371,9 @@ class BCAttn:
             _HAS_GATHER,
             combine_subtiles,
             decode_row_layout,
-            _paged_attn_decode_split_kernel,
+            decode_launch_overrides,
+            decode_split_target,
+            decode_split_kernel_for,
             _paged_attn_decode_combine_kernel,
             _paged_attn_decode_split_kernel_pq,
             _paged_attn_decode_combine_kernel_pq,
@@ -385,13 +387,19 @@ class BCAttn:
         qh, kvh = self.num_q_heads, self.num_kv_heads
         group_size = qh // kvh
 
+        # Per backend / architecture defaults (util/backend.py), each overridable by EXL3_DEC_* (shared with
+        # the eager launch, so a fallback keeps the tuning)
         block_n, split_warps, split_stages = attn_decode_config(dev, hd_pad)
+        env_warps, env_stages, env_block_n = decode_launch_overrides()
+        block_n = env_block_n or block_n
+        split_warps = split_warps if env_warps is None else env_warps
+        split_stages = split_stages if env_stages is None else env_stages
         block_rows, h_blocks = decode_row_layout(q_len, group_size, hd_pad)
         programs = bsz * kvh * h_blocks
 
         # The live split count and split length are runtime kernel arguments derived from the
         # block-table bound per call (patched into the graph); the grid is sized to the cap
-        target = 2 * _get_sm_count(dev)
+        target = decode_split_target(_get_sm_count(dev), q_len)
         splits_cap = max(1, min(target // programs, 128))
         window_left, window_right = _normalize_window(self.window_size)
 
@@ -418,7 +426,8 @@ class BCAttn:
             SOFTCAP = float(self.softcap or 0.0), FINAL = False, HAS_SINKS = False,
             BLOCK_ROWS = block_rows, BLOCK_N = block_n,
         )
-        split_kernel, combine_kernel = _paged_attn_decode_split_kernel, _paged_attn_decode_combine_kernel
+        split_kernel = decode_split_kernel_for(self.k_bits if self.quant else 0, self.v_bits if self.quant else 0, hd, hd_pad)
+        combine_kernel = _paged_attn_decode_combine_kernel
         if self.per_query:
             # Per-query forms: factored relative states + flipped fp16 bank, sinks per (row, head) in the combine
             rb = self.module.rel_bias
