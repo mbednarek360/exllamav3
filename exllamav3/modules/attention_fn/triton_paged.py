@@ -2008,11 +2008,14 @@ def paged_attn_triton_decode(
         _decode_sm_count[dev] = torch.cuda.get_device_properties(q.device).multi_processor_count
     target = decode_split_target(_decode_sm_count[dev], q_len)
 
+    def split_count(block_n):
+        if num_splits is not None:
+            return num_splits
+        return max(1, min(target // programs, triton.cdiv(max_k_len, 1 * block_n), 128))
+
     def prepare(block_n):
         """Split count, partial buffers and the split kernel's argument list for one kv tile."""
-        splits = num_splits
-        if splits is None:
-            splits = max(1, min(target // programs, triton.cdiv(max_k_len, 1 * block_n), 128))
+        splits = split_count(block_n)
         split_len = triton.cdiv(triton.cdiv(max_k_len, splits), block_n) * block_n
         if splits > 1:
             partial_o = torch.empty(programs * splits * block_rows * hd_pad, dtype = torch.float32, device = q.device)
@@ -2034,8 +2037,11 @@ def paged_attn_triton_decode(
         return args, splits, partial_o, partial_ml
 
     with torch.cuda.device(q.device):
+        # The single-split (FINAL) specialization has its own footprint, and the automatic split count depends on
+        # the kv tile, so the key carries FINAL per candidate
+        finals = tuple(split_count(bn) == 1 for _, bn in candidates)
         pick_key = (head_dim, hd_pad, qck, qcv, q_len, block_rows, h_blocks, bool(causal), window_left >= 0,
-                    window_right >= 0, has_sinks, num_warps, tuple(candidates), split_kernel.__name__) + \
+                    window_right >= 0, has_sinks, num_warps, tuple(candidates), finals, split_kernel.__name__) + \
                    ((sink_rows, rel_extent, d_rel, d_rel_pad) if per_query else ())
         num_stages, block_n = pick_config(
             q.device, "paged_attn_decode", pick_key, candidates,
