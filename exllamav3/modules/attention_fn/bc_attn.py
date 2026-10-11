@@ -448,8 +448,15 @@ class BCAttn:
                 SINK_ROWS = True, REL_EXTENT = rb.extent,
                 D_REL = d_rel, D_REL_PAD = d_rel_pad, T_W = t_w,
             )
-        k_split = _compile_kernel(dev, split_kernel, sig, consts, split_warps, split_stages,
-                                  pointer_range_32 = self._pointer_range_32())
+        try:
+            k_split = _compile_kernel(dev, split_kernel, sig, consts, split_warps, split_stages,
+                                      pointer_range_32 = self._pointer_range_32())
+        except BCKernelTooLarge:
+            # Same fallback as the eager launch: a multi-stage pick that overflows at this row tile retries single-stage
+            if split_stages <= 1:
+                raise
+            k_split = _compile_kernel(dev, split_kernel, sig, consts, split_warps, 1,
+                                      pointer_range_32 = self._pointer_range_32())
 
         sig_c = {
             "partial_o": "*fp32:16", "partial_ml": "*fp32:16", "out": "*fp16:16", "h32": "*fp16:16",

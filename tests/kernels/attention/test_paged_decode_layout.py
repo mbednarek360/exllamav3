@@ -69,3 +69,14 @@ def test_decode_layout_vs_prefill(device, head_dim, bits, q_len, group, num_spli
     o_dec = paged_attn_triton_decode(**common, num_splits = num_splits)
     o_pre = paged_attn_triton_prefill(**common)
     torch.testing.assert_close(o_dec, o_pre, rtol = 0, atol = 2e-3)
+
+
+@pytest.mark.parametrize("num_splits", [1, 16])
+@torch.inference_mode()
+def test_decode_stage_fallback(device, monkeypatch, num_splits):
+    # EXL3_DEC_STAGES=2 with the Q4W kernel at a 128-row tile (16 q heads per kv head, 8-token verify, head_dim 256)
+    # overflows 64 KB of shared memory; the launch must drop to single-stage instead of raising NoFittingConfig
+    for name, value in (("EXL3_DEC_GROUP", "1"), ("EXL3_DEC_Q4W", "1"), ("EXL3_DEC_STAGES", "2"),
+                        ("EXL3_DEC_BLOCK_N", "16")):
+        monkeypatch.setenv(name, value)
+    test_decode_layout_vs_prefill(device, head_dim = 256, bits = 4, q_len = 8, group = 16, num_splits = num_splits)

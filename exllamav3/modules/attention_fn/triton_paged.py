@@ -1984,8 +1984,12 @@ def paged_attn_triton_decode(
         num_warps = cfg_warps
     if num_stages is None:
         num_stages = cfg_stages
-    # K + V tiles in smem across num_stages; on small-smem devices the ladder halves the kv tile
-    candidates = halving_ladder(cfg_block_n) if block_n is None else [block_n]
+    # K + V tiles in smem across num_stages; on small-smem devices the ladder halves the kv tile, then retries
+    # single-stage (a multi-stage pick, e.g. EXL3_DEC_STAGES, can overflow at the widest row tiles)
+    block_ns = halving_ladder(cfg_block_n) if block_n is None else [block_n]
+    candidates = [(num_stages, bn) for bn in block_ns]
+    if num_stages > 1:
+        candidates += [(1, bn) for bn in block_ns]
 
     group_size = n_q_heads // n_kv_heads
     block_rows, h_blocks = decode_row_layout(q_len, group_size, hd_pad)
@@ -2031,12 +2035,12 @@ def paged_attn_triton_decode(
 
     with torch.cuda.device(q.device):
         pick_key = (head_dim, hd_pad, qck, qcv, q_len, block_rows, h_blocks, bool(causal), window_left >= 0,
-                    window_right >= 0, has_sinks, num_warps, num_stages, tuple(candidates), split_kernel.__name__) + \
+                    window_right >= 0, has_sinks, num_warps, tuple(candidates), split_kernel.__name__) + \
                    ((sink_rows, rel_extent, d_rel, d_rel_pad) if per_query else ())
-        block_n = pick_config(
+        num_stages, block_n = pick_config(
             q.device, "paged_attn_decode", pick_key, candidates,
-            lambda bn: shared_bytes(split_kernel, prepare(bn)[0],
-                                    num_warps = num_warps, num_stages = num_stages))
+            lambda c: shared_bytes(split_kernel, prepare(c[1])[0],
+                                   num_warps = num_warps, num_stages = c[0]))
         args, num_splits, partial_o, partial_ml = prepare(block_n)
 
         if k is not None and kv_append_len:
