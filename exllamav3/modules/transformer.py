@@ -5,7 +5,7 @@ from ..util.tensor import to2
 from ..util.device_copy import to_device
 from ..model.config import Config
 from . import Module, RMSNorm, LayerNorm, Attention, GatedDeltaNet, GatedMLP, MLP, BlockSparseMLP, Linear
-from .hyperconnections import HyperConnection, hc_flush
+from .hyperconnections import HyperConnection, GatedResidual, hc_flush
 from ..util import profile_opt
 
 class TransformerBlock(Module):
@@ -243,25 +243,37 @@ class TransformerBlock(Module):
                 x += y
 
         if export_state:
-            hc_flush(params)
-            s = params.get("export_states")
-            if not s:
-                s = params["export_states"] = []
-            # With hyperconnections the residual is a stream stack; export the stream mean as
-            # the collapsed hidden state (streams start as broadcast copies of the embedding),
-            # unless the connection names the state itself
-            if not self.attn_hc:
-                x_ = x
-            elif hasattr(self.attn_hc, "export_state"):
-                x_ = self.attn_hc.export_state(x)
+            # GatedResidual (Qwen4) carries a 4-stream stack whose single-stream hidden state is
+            # the collapsed mix entering the next site (next block's attn_hc, or the final mixer).
+            # Deferring the export to next_site avoids computing the mix twice and matches the
+            # single-stream aux hidden states that Qwen4 DFlash2 drafters were trained on.
+            if (
+                isinstance(self.mlp_hc, GatedResidual)
+                and self.mlp_hc.next_site is not None
+                and self.layer_scalar_f is None
+                and not hasattr(self.attn_hc, "export_state")
+            ):
+                params["gr_export_site"] = self.mlp_hc.next_site
             else:
-                x_ = x.mean(dim = 2)
-            if x_.dtype == torch.half:
-                s.append(x_.clamp_(-65504.0, 65504.0))
-            else:
-                x_ = x_.half()
-                x_.clamp_(-65504.0, 65504.0)
-                s.append(x_)
+                hc_flush(params)
+                s = params.get("export_states")
+                if not s:
+                    s = params["export_states"] = []
+                # With hyperconnections the residual is a stream stack; export the stream mean as
+                # the collapsed hidden state (streams start as broadcast copies of the embedding),
+                # unless the connection names the state itself
+                if not self.attn_hc:
+                    x_ = x
+                elif hasattr(self.attn_hc, "export_state"):
+                    x_ = self.attn_hc.export_state(x)
+                else:
+                    x_ = x.mean(dim = 2)
+                if x_.dtype == torch.half:
+                    s.append(x_.clamp_(-65504.0, 65504.0))
+                else:
+                    x_ = x_.half()
+                    x_.clamp_(-65504.0, 65504.0)
+                    s.append(x_)
 
         if self.layer_scalar_f is not None:
             hc_flush(params)

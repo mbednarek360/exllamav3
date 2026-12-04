@@ -521,8 +521,10 @@ class Model_LSMixin(ABC):
     ):
         for h in getattr(self.config, "moe_cpu_hosts", {}).values():
             h.begin_pass()
-        self.run_section(x, params, 0, self.last_kv_end, True)
+        x = self.run_section(x, params, 0, self.last_kv_end, True)
         hc_flush(params)
+        if (site := params.get("gr_export_site")) is not None:
+            site.forward(site.prepare_for_device(x, params), params)
         del params["prefill"]
         return None
 
