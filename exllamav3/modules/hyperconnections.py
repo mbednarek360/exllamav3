@@ -782,11 +782,22 @@ class GatedResidual(Module):
                          * normed.float().view(R, H, Dh)).mean(dim = -2).half()
         return post, mixed
 
+    def _record_exported_mix(self, mixed: torch.Tensor, params: dict):
+        if params.get("gr_export_site") is self:
+            params.pop("gr_export_site")
+            states = params.get("export_states")
+            if states is None:
+                states = params["export_states"] = []
+            # _mix() may return a shared workspace view; out-of-place clamp allocates a fresh tensor
+            states.append(mixed.clamp(-65504.0, 65504.0))
+
     def mix(self, streams: torch.Tensor, params: dict):
         """(b, s, H, D) fp32 -> (inject gates (b, s, H) fp32, None, collapsed (b, s, D) half)."""
         b, s = streams.shape[:2]
         post, mixed = self._mix(streams, params = params)
-        return post.view(b, s, self.hc_mult), None, mixed.view(b, s, self.hidden_size)
+        mixed = mixed.view(b, s, self.hidden_size)
+        self._record_exported_mix(mixed, params)
+        return post.view(b, s, self.hc_mult), None, mixed
 
     def mix_norm(self, streams: torch.Tensor, params: dict, norm):
         """HyperConnection.mix_norm interface: the norm is never folded here (normed False)"""
@@ -886,6 +897,7 @@ class GatedResidual(Module):
         # Conversion passes hold this output while other modules run; give them fresh tensors
         _, mixed = self._mix(x, cached = "capture" not in params and "quant_preserve" not in params, params = params)
         mixed = mixed.view(b, s, self.hidden_size)
+        self._record_exported_mix(mixed, params)
         dt = out_dtype or self.out_dtype
         return mixed if dt is None else mixed.to(dt)
 

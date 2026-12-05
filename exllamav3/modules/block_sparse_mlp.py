@@ -11,7 +11,7 @@ from .multilinear import MultiLinear
 from ..ext import exllamav3_ext as ext
 from ..util.backend import MOE_FUSED_ROWS, MOE_BATCH_RECON, MOE_MTILE, DECODE_MAX_BSZ
 from dataclasses import dataclass
-from .mlp import MLP, GatedMLP, capture_out_sensitivity, MAX_BSZN
+from .mlp import MLP, GatedMLP, capture_out_sensitivity, MAX_BSZN, _fusable
 from .rmsnorm import RMSNorm
 from .layernorm import LayerNorm
 from .block_sparse_mlp_cpu import BlockSparseMLP_CPU
@@ -662,6 +662,8 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 and self.shared_experts_post_norm is None   # TODO: embed post_norm in BC
                 and not self.alt_residual_channel  # TODO: allow residual channel switching in BC (Gemma4)
                 and self.latent_in is None  # the graph would merge the shared output at the latent width
+                # BC_GatedMLP writes the shared output at the hidden width: no padded down projection
+                and all(d.out_features == self.hidden_size for d in self.shared_experts.downs)
             ):
                 self.bc_sh_exp = True
                 sh_exp_bc = self.shared_experts.bc
@@ -1148,12 +1150,19 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         # Shape of the routed sum: the experts' width is the latent width in a latent MoE
         eshape = x.shape[:-1] + (self.expert_size,)
 
+        # The fused decode paths run the shared experts (and gate) inside BC_BlockSparseMLP, skipping their
+        # Linear.forward: LoRA and per-projection controls on them need the unfused path (see mlp._fusable)
+        shared_fusable = not self.bc_sh_exp or (
+            self.shared_experts.is_fusable(params) and
+            (self.shared_gate is None or _fusable(params, (self.shared_gate,)))
+        )
+
         # Decode-sized step of a plain quantized layer: router and fused decode kernels as one call
         if bsz <= self._bszn_max() and self.bc_routable is not False:
             if self.bc_routable is None:
                 self.bc_routable = self._bc_route_arm()
             if (
-                self.bc_routable and not self.cpu_offload and self.cpu_split_first is None and
+                self.bc_routable and shared_fusable and not self.cpu_offload and self.cpu_split_first is None and
                 not (params.get("activate_all_experts") or params.get("autosplit_measure") or
                      params.get("tp_warmup") or "capture_sens" in params)
             ):
@@ -1172,7 +1181,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         # f_threshold-1 instead of MAX_BSZN). Expert-range shards (CPU split, TP) are masked
         # inside the kernel (out-of-range picks contribute exact zeros). Shared experts run
         # through BC_GatedMLP's own multi-row graph ahead of the kernel (see mlp.py)
-        bszn_eligible = self.bc is not None and bsz <= self._bszn_max()
+        bszn_eligible = self.bc is not None and bsz <= self._bszn_max() and shared_fusable
 
         # Routing
         if self.router_pre_norm:
@@ -1274,7 +1283,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
 
         # Torch/C++/fused path
         elif (
-            (bsz >= self.f_threshold and not bszn_eligible) or not self.is_quantized or
+            not bszn_eligible or not self.is_quantized or
             self.config.infer_params.no_reconstruct or
             not (self.support_quant_paths or bszn_eligible)
         ):
